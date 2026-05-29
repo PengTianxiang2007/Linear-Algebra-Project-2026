@@ -1,0 +1,148 @@
+diff --git a/src/lerobot/scripts/lerobot_eval.py b/src/lerobot/scripts/lerobot_eval.py
+index 0d66fa1a..0ec92a5a 100644
+--- a/src/lerobot/scripts/lerobot_eval.py
++++ b/src/lerobot/scripts/lerobot_eval.py
+@@ -144,6 +144,8 @@ def rollout(
+     all_rewards = []
+     all_successes = []
+     all_dones = []
++    all_model_times = []
++    all_env_times = []
+ 
+     step = 0
+     # Keep track of which environments are done.
+@@ -166,8 +168,10 @@ def rollout(
+         # TODO: works with SyncVectorEnv but not AsyncVectorEnv
+         observation = add_envs_task(env, observation)
+         observation = preprocessor(observation)
++        t_model_start = time.time()
+         with torch.inference_mode():
+             action = policy.select_action(observation)
++        all_model_times.append(time.time() - t_model_start)
+         action = postprocessor(action)
+ 
+         # Convert to CPU / numpy.
+@@ -175,7 +179,9 @@ def rollout(
+         assert action_numpy.ndim == 2, "Action dimensions should be (batch, action_dim)"
+ 
+         # Apply the next action.
++        t_env_start = time.time()
+         observation, reward, terminated, truncated, info = env.step(action_numpy)
++        all_env_times.append(time.time() - t_env_start)
+         if render_callback is not None:
+             render_callback(env)
+ 
+@@ -223,6 +229,8 @@ def rollout(
+         "reward": torch.stack(all_rewards, dim=1),
+         "success": torch.stack(all_successes, dim=1),
+         "done": torch.stack(all_dones, dim=1),
++        "model_time_s": all_model_times,
++        "env_time_s": all_env_times,
+     }
+     if return_observations:
+         stacked_observations = {}
+@@ -281,6 +289,8 @@ def eval_policy(
+     max_rewards = []
+     all_successes = []
+     all_seeds = []
++    all_model_times = []
++    all_env_times = []
+     threads = []  # for video saving threads
+     n_episodes_rendered = 0  # for saving the correct number of videos
+ 
+@@ -326,6 +336,10 @@ def eval_policy(
+             render_callback=render_frame if max_episodes_rendered > 0 else None,
+         )
+ 
++        # Collect per-step timing data
++        all_model_times.extend(rollout_data["model_time_s"])
++        all_env_times.extend(rollout_data["env_time_s"])
++
+         # Figure out where in each rollout sequence the first done condition was encountered (results after
+         # this won't be included).
+         n_steps = rollout_data["done"].shape[1]
+@@ -423,6 +437,15 @@ def eval_policy(
+             "pc_success": float(np.nanmean(all_successes[:n_episodes]) * 100),
+             "eval_s": time.time() - start,
+             "eval_ep_s": (time.time() - start) / n_episodes,
++            "model_time_mean_ms": float(np.mean(all_model_times) * 1000),
++            "model_time_std_ms": float(np.std(all_model_times) * 1000),
++            "model_time_min_ms": float(np.min(all_model_times) * 1000),
++            "model_time_max_ms": float(np.max(all_model_times) * 1000),
++            "env_time_mean_ms": float(np.mean(all_env_times) * 1000),
++            "env_time_std_ms": float(np.std(all_env_times) * 1000),
++            "env_time_min_ms": float(np.min(all_env_times) * 1000),
++            "env_time_max_ms": float(np.max(all_env_times) * 1000),
++            "time_ratio_env_to_model": float(np.mean(all_env_times) / max(np.mean(all_model_times), 1e-12)),
+         },
+     }
+ 
+@@ -432,6 +455,9 @@ def eval_policy(
+     if max_episodes_rendered > 0:
+         info["video_paths"] = video_paths
+ 
++    info["raw_model_times"] = all_model_times
++    info["raw_env_times"] = all_env_times
++
+     return info
+ 
+ 
+@@ -552,9 +578,11 @@ class TaskMetrics(TypedDict):
+     max_rewards: list[float]
+     successes: list[bool]
+     video_paths: list[str]
++    model_times: list[float]
++    env_times: list[float]
+ 
+ 
+-ACC_KEYS = ("sum_rewards", "max_rewards", "successes", "video_paths")
++ACC_KEYS = ("sum_rewards", "max_rewards", "successes", "video_paths", "model_times", "env_times")
+ 
+ 
+ def eval_one(
+@@ -591,6 +619,8 @@ def eval_one(
+         max_rewards=[ep["max_reward"] for ep in per_episode],
+         successes=[ep["success"] for ep in per_episode],
+         video_paths=task_result.get("video_paths", []),
++        model_times=task_result.get("raw_model_times", []),
++        env_times=task_result.get("raw_env_times", []),
+     )
+ 
+ 
+@@ -684,6 +714,8 @@ def eval_policy_all(
+         _append("sum_rewards", metrics.get("sum_rewards"))
+         _append("max_rewards", metrics.get("max_rewards"))
+         _append("successes", metrics.get("successes"))
++        _append("model_times", metrics.get("model_times"))
++        _append("env_times", metrics.get("env_times"))
+         # video_paths is list-like
+         paths = metrics.get("video_paths", [])
+         if paths:
+@@ -738,6 +770,8 @@ def eval_policy_all(
+             "pc_success": _agg_from_list(acc["successes"]) * 100 if acc["successes"] else float("nan"),
+             "n_episodes": len(acc["sum_rewards"]),
+             "video_paths": list(acc["video_paths"]),
++            "model_time_mean_ms": _agg_from_list(acc["model_times"]) * 1000 if acc["model_times"] else float("nan"),
++            "env_time_mean_ms": _agg_from_list(acc["env_times"]) * 1000 if acc["env_times"] else float("nan"),
+         }
+ 
+     # overall aggregates
+@@ -749,6 +783,18 @@ def eval_policy_all(
+         "eval_s": time.time() - start_t,
+         "eval_ep_s": (time.time() - start_t) / max(1, len(overall["sum_rewards"])),
+         "video_paths": list(overall["video_paths"]),
++        "model_time_mean_ms": _agg_from_list(overall["model_times"]) * 1000 if overall["model_times"] else float("nan"),
++        "model_time_std_ms": float(np.std(overall["model_times"])) * 1000 if overall["model_times"] else float("nan"),
++        "model_time_min_ms": float(np.min(overall["model_times"])) * 1000 if overall["model_times"] else float("nan"),
++        "model_time_max_ms": float(np.max(overall["model_times"])) * 1000 if overall["model_times"] else float("nan"),
++        "env_time_mean_ms": _agg_from_list(overall["env_times"]) * 1000 if overall["env_times"] else float("nan"),
++        "env_time_std_ms": float(np.std(overall["env_times"])) * 1000 if overall["env_times"] else float("nan"),
++        "env_time_min_ms": float(np.min(overall["env_times"])) * 1000 if overall["env_times"] else float("nan"),
++        "env_time_max_ms": float(np.max(overall["env_times"])) * 1000 if overall["env_times"] else float("nan"),
++        "time_ratio_env_to_model": (
++            float(np.mean(overall["env_times"]) / max(np.mean(overall["model_times"]), 1e-12))
++            if overall["env_times"] and overall["model_times"] else float("nan")
++        ),
+     }
+ 
+     return {
